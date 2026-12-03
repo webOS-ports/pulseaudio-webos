@@ -2867,6 +2867,8 @@ static void parse_message(char *msgbuf, int bufsize, struct userdata *u)
     }
 }
 
+static void close_connection(struct userdata *u);
+
 /* pa_io_event_cb_t - IO event handler for socket,
  * this will create connections and assign an
  * appropriate IO event handler */
@@ -2885,66 +2887,71 @@ static void handle_io_event_socket(pa_mainloop_api *ea, pa_io_event *e, int fd, 
 
     if (events & PA_IO_EVENT_INPUT)
     {
-        /* do we have a connection on our socket yet? */
-        if (-1 == u->newsockfd)
+        /* One audiod connection at a time. A new one while one is open means
+         * audiod reconnected, so the open one is stale: drop it and take the
+         * new one. Leaving the new one unaccepted kept the listening socket
+         * readable, so the main loop called us again at once, for ever:
+         * pulseaudio spun a core and flooded the journal with this message,
+         * hundreds of lines a second. */
+        if (-1 != u->newsockfd)
         {
-            if (-1 == (u->newsockfd = accept(u->sockfd, (struct sockaddr *)&peer, &peerlen)))
-            {
-                pa_log_info("handle_io_event_socket could not create new connection on socket:%s", strerror(errno));
-            }
-            else
-            {
-                /* create new io handler to deal with data send to this connection */
-                u->connev =
-                    u->core->mainloop->io_new(u->core->mainloop, u->newsockfd,
-                                              PA_IO_EVENT_INPUT |
-                                                  PA_IO_EVENT_HANGUP | PA_IO_EVENT_ERROR,
-                                              handle_io_event_connection, u);
-                u->connectionactive = true; /* flag that we have an active connection */
-                u->rxlen = 0;
+            pa_log_info("handle_io_event_socket: audiod connected again, dropping the old connection");
+            close_connection(u);
+        }
+        if (-1 == (u->newsockfd = accept(u->sockfd, (struct sockaddr *)&peer, &peerlen)))
+        {
+            pa_log_info("handle_io_event_socket could not create new connection on socket:%s", strerror(errno));
+        }
+        else
+        {
+            /* create new io handler to deal with data send to this connection */
+            u->connev =
+                u->core->mainloop->io_new(u->core->mainloop, u->newsockfd,
+                                          PA_IO_EVENT_INPUT |
+                                              PA_IO_EVENT_HANGUP | PA_IO_EVENT_ERROR,
+                                          handle_io_event_connection, u);
+            u->connectionactive = true; /* flag that we have an active connection */
+            u->rxlen = 0;
 
-                // TODO to check if we need to send sink input index and corresponding app name with one more loop for both sink and source
-                /* Tell audiod how many sink of each category is opened */
-                for (sink = eVirtualSink_First; sink <= eVirtualSink_Last; sink++)
+            // TODO to check if we need to send sink input index and corresponding app name with one more loop for both sink and source
+            /* Tell audiod how many sink of each category is opened */
+            for (sink = eVirtualSink_First; sink <= eVirtualSink_Last; sink++)
+            {
+                if (u->audiod_sink_input_opened[sink] > 0)
                 {
-                    if (u->audiod_sink_input_opened[sink] > 0)
-                    {
-                        struct paReplyToPolicySet policySet;
-                        memset(&policySet, 0, sizeof(policySet));
-                        policySet.Type = PAUDIOD_REPLY_POLICY_SINK_CATEGORY;
-                        policySet.stream = sink;
-                        policySet.count = u->audiod_sink_input_opened[sink];
+                    struct paReplyToPolicySet policySet;
+                    memset(&policySet, 0, sizeof(policySet));
+                    policySet.Type = PAUDIOD_REPLY_POLICY_SINK_CATEGORY;
+                    policySet.stream = sink;
+                    policySet.count = u->audiod_sink_input_opened[sink];
 
-                        if (!send_to_audiod(u, PAUDIOD_REPLY_MSGTYPE_POLICY, 0, &policySet, sizeof(policySet)))
-                            pa_log("handle_io_event_socket: send failed");
-                        else
-                            pa_log_info("handle_io_event_socket: stream count for sink %d (%d)",
-                                        sink, u->audiod_sink_input_opened[sink]);
-                    }
+                    if (!send_to_audiod(u, PAUDIOD_REPLY_MSGTYPE_POLICY, 0, &policySet, sizeof(policySet)))
+                        pa_log("handle_io_event_socket: send failed");
+                    else
+                        pa_log_info("handle_io_event_socket: stream count for sink %d (%d)",
+                                    sink, u->audiod_sink_input_opened[sink]);
                 }
+            }
 
-                /* Tell audiod how many source of each category is opened */
-                for (source = eVirtualSource_First; source <= eVirtualSource_Last; source++)
+            /* Tell audiod how many source of each category is opened */
+            for (source = eVirtualSource_First; source <= eVirtualSource_Last; source++)
+            {
+                if (u->audiod_source_output_opened[source] > 0)
                 {
-                    if (u->audiod_source_output_opened[source] > 0)
-                    {
-                        struct paReplyToPolicySet policySet;
-                        memset(&policySet, 0, sizeof(policySet));
-                        policySet.Type = PAUDIOD_REPLY_POLICY_SOURCE_CATEGORY;
-                        policySet.stream = source;
-                        policySet.count = u->audiod_source_output_opened[source];
+                    struct paReplyToPolicySet policySet;
+                    memset(&policySet, 0, sizeof(policySet));
+                    policySet.Type = PAUDIOD_REPLY_POLICY_SOURCE_CATEGORY;
+                    policySet.stream = source;
+                    policySet.count = u->audiod_source_output_opened[source];
 
-                        if (!send_to_audiod(u, PAUDIOD_REPLY_MSGTYPE_POLICY, 0, &policySet, sizeof(policySet)))
-                            pa_log("handle_io_event_socket: send failed");
-                        else
-                            pa_log_info("handle_io_event_socket: stream count for source %d (%d)",
-                                        source, u->audiod_source_output_opened[source]);
-                    }
+                    if (!send_to_audiod(u, PAUDIOD_REPLY_MSGTYPE_POLICY, 0, &policySet, sizeof(policySet)))
+                        pa_log("handle_io_event_socket: send failed");
+                    else
+                        pa_log_info("handle_io_event_socket: stream count for source %d (%d)",
+                                    source, u->audiod_source_output_opened[source]);
                 }
             }
         }
-        else
-            pa_log("handle_io_event_socket could not create new connection on socket");
     }
 }
 
