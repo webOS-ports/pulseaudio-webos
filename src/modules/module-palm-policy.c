@@ -1224,6 +1224,10 @@ static bool virtual_source_set_mute(int sourceid, int mute, struct userdata *u)
     {
         for (thelistitem = u->sourceoutputnodelist; thelistitem != NULL; thelistitem = thelistitem->next)
         {
+            /* A stream being moved has no source until its move finishes;
+             * its own move_finish hook sets it up then. */
+            if (!thelistitem->sourceoutput->source)
+                continue;
             pa_log_debug("[%s] Available sourceId:%d name:%s",
                          __func__, thelistitem->virtualsourceid, thelistitem->sourceoutput->source->name);
             if (thelistitem->virtualsourceid == sourceid)
@@ -1341,6 +1345,10 @@ static bool virtual_sink_input_set_volume(int sinkid, int volumetoset, int volum
         /* walk the list of sink-inputs we know about and update their volume */
         for (thelistitem = u->sinkinputnodelist; thelistitem != NULL; thelistitem = thelistitem->next)
         {
+            /* A stream being moved has no sink until its move finishes;
+             * its own move_finish hook sets it up then. */
+            if (!thelistitem->sinkinput->sink)
+                continue;
             if (thelistitem->virtualsinkid == sinkid)
             {
                 if (!pa_sink_input_is_passthrough(thelistitem->sinkinput))
@@ -1451,6 +1459,10 @@ static void virtual_source_input_index_set_volume(int sourceId, int index, int v
     {
         for (thelistitem = u->sourceoutputnodelist; thelistitem != NULL; thelistitem = thelistitem->next)
         {
+            /* A stream being moved has no source until its move finishes;
+             * its own move_finish hook sets it up then. */
+            if (!thelistitem->sourceoutput->source)
+                continue;
             pa_log_debug("[%s] Available sourceId:%d name:%s",
                          __func__, thelistitem->virtualsourceid, thelistitem->sourceoutput->source->name);
             if ((thelistitem->virtualsourceid == sourceId) && (thelistitem->sourceoutputidx == index))
@@ -1501,6 +1513,10 @@ static bool virtual_source_input_set_volume(int sourceId, int volumetoset, int v
         /* walk the list of sink-inputs we know about and update their volume */
         for (thelistitem = u->sourceoutputnodelist; thelistitem != NULL; thelistitem = thelistitem->next)
         {
+            /* A stream being moved has no source until its move finishes;
+             * its own move_finish hook sets it up then. */
+            if (!thelistitem->sourceoutput->source)
+                continue;
             pa_log_debug("[%s] Available sourceId:%d name:%s",
                          __func__, thelistitem->virtualsourceid, thelistitem->sourceoutput->source->name);
             if (thelistitem->virtualsourceid == sourceId)
@@ -1549,6 +1565,10 @@ static bool virtual_sink_input_set_mute(int sinkid, bool mute, struct userdata *
     {
         for (thelistitem = u->sinkinputnodelist; thelistitem != NULL; thelistitem = thelistitem->next)
         {
+            /* A stream being moved has no sink until its move finishes;
+             * its own move_finish hook sets it up then. */
+            if (!thelistitem->sinkinput->sink)
+                continue;
             pa_log_debug("[%s] Available sinkId:%d name:%s : %d",
                          __func__, thelistitem->virtualsinkid, thelistitem->sinkinput->sink->name, thelistitem->sinkinputidx);
             if (thelistitem->virtualsinkid == sinkid)
