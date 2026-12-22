@@ -658,6 +658,154 @@ TEST(Bluetooth, sinkNameIsBoundedAndTerminated)
     CHECK_EQ(tiny[0], '\0');
 }
 
+/* --- reconnection ---------------------------------------------------------- */
+
+/* A listening socket standing in for the module's own, and a client that
+ * connects to it as audiod does. */
+static int listen_on(struct sockaddr_un *addr, socklen_t *len)
+{
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
+
+    memset(addr, 0, sizeof(*addr));
+    addr->sun_family = AF_UNIX;
+    /* abstract, like the module's, and unique to this process */
+    snprintf(addr->sun_path + 1, sizeof(addr->sun_path) - 1, "palm-policy-test-%d", (int)getpid());
+    *len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + strlen(addr->sun_path + 1));
+    if (fd < 0 || bind(fd, (struct sockaddr *)addr, *len) != 0 || listen(fd, 4) != 0) {
+        perror("listen_on");
+        abort();
+    }
+    return fd;
+}
+
+static int connect_to(const struct sockaddr_un *addr, socklen_t len)
+{
+    /* reads give up after two seconds: a connection the module never took
+     * fails the test instead of hanging it */
+    struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+
+    if (fd < 0 || setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0 ||
+        connect(fd, (const struct sockaddr *)addr, len) != 0) {
+        perror("connect_to");
+        abort();
+    }
+    return fd;
+}
+
+/* audiod connecting again while its old connection is still open: the module
+ * used to leave the new one in the listen queue, so the socket stayed readable
+ * and the main loop called the handler again at once, for ever. */
+TEST(Reconnect, aSecondConnectionReplacesTheFirst)
+{
+    struct fixture f;
+    struct sockaddr_un addr;
+    socklen_t len;
+    int first, second;
+    char c;
+
+    fixture_up(&f);
+    /* the fixture's socketpair is not a connection this test makes */
+    close_connection(f.u);
+    f.u->sockfd = listen_on(&addr, &len);
+
+    first = connect_to(&addr, len);
+    handle_io_event_socket(pa_mainloop_get_api(f.ml), NULL, f.u->sockfd, PA_IO_EVENT_INPUT, f.u);
+    CHECK(f.u->newsockfd != -1);
+    CHECK(f.u->connectionactive);
+    CHECK(f.u->connev != NULL);
+
+    second = connect_to(&addr, len);
+    handle_io_event_socket(pa_mainloop_get_api(f.ml), NULL, f.u->sockfd, PA_IO_EVENT_INPUT, f.u);
+    CHECK(f.u->newsockfd != -1);
+    CHECK(f.u->connectionactive);
+    CHECK(f.u->connev != NULL);
+
+    /* nothing is left waiting: the socket is no longer readable */
+    CHECK_EQ(accept(f.u->sockfd, NULL, NULL), -1);
+    CHECK(errno == EAGAIN || errno == EWOULDBLOCK);
+    /* the old connection was closed: audiod's end of it reads end of file */
+    CHECK_EQ(read(first, &c, 1), 0);
+    /* and the new one is the module's: what it sends reaches the second client */
+    CHECK(send_to_audiod(f.u, PAUDIOD_REPLY_MSGTYPE_POLICY, 0, NULL, 0));
+    {
+        char reply[SIZE_MESG_TO_AUDIOD];
+        size_t got = 0;
+        ssize_t n;
+        while (got < sizeof(reply) && (n = read(second, reply + got, sizeof(reply) - got)) > 0)
+            got += (size_t)n;
+        CHECK_EQ(got, sizeof(reply));
+    }
+
+    close_connection(f.u);
+    close(f.u->sockfd);
+    f.u->sockfd = -1;
+    close(first);
+    close(second);
+    fixture_down(&f);
+}
+
+/* --- streams being moved ---------------------------------------------------- */
+
+/* pa_source_move_all_* and pa_sink_move_all_* detach every stream before they
+ * reattach the first: while the first one's move_finish hook runs, the others
+ * have no source or sink. Setting a class's volume or mute then must leave
+ * them alone, not dereference it (a SIGSEGV that took sound away until a
+ * reboot, stopping a recording on a Pixel 9a). These streams are in the lists
+ * and nowhere else, so touching one would crash the test. */
+static struct sinkinputnode *moving_sink_input(struct userdata *u, pa_sink_input *si, int sinkid)
+{
+    struct sinkinputnode *node = pa_xnew0(struct sinkinputnode, 1);
+
+    memset(si, 0, sizeof(*si));
+    si->index = 50;
+    node->sinkinput = si;
+    node->sinkinputidx = 50;
+    node->virtualsinkid = sinkid;
+    PA_LLIST_PREPEND(struct sinkinputnode, u->sinkinputnodelist, node);
+    return node;
+}
+
+static struct sourceoutputnode *moving_source_output(struct userdata *u, pa_source_output *so, int sourceid)
+{
+    struct sourceoutputnode *node = pa_xnew0(struct sourceoutputnode, 1);
+
+    memset(so, 0, sizeof(*so));
+    so->index = 60;
+    node->sourceoutput = so;
+    node->sourceoutputidx = 60;
+    node->virtualsourceid = sourceid;
+    PA_LLIST_PREPEND(struct sourceoutputnode, u->sourceoutputnodelist, node);
+    return node;
+}
+
+TEST(Moving, aSinkInputWithNoSinkIsLeftAlone)
+{
+    struct fixture f;
+    pa_sink_input si;
+
+    fixture_up(&f);
+    moving_sink_input(f.u, &si, edefaultapp);
+    CHECK(virtual_sink_input_set_volume(edefaultapp, 50, f.u->sink_mapping_table[edefaultapp].volumetable, f.u));
+    CHECK(virtual_sink_input_set_mute(edefaultapp, true, f.u));
+    CHECK(si.sink == NULL);
+    fixture_down(&f);
+}
+
+TEST(Moving, aSourceOutputWithNoSourceIsLeftAlone)
+{
+    struct fixture f;
+    pa_source_output so;
+
+    fixture_up(&f);
+    moving_source_output(f.u, &so, erecord);
+    CHECK(virtual_source_set_mute(erecord, 1, f.u));
+    CHECK(virtual_source_input_set_volume(erecord, 50, f.u->source_mapping_table[erecord].volumetable, f.u));
+    virtual_source_input_index_set_volume(erecord, 60, 50, f.u->source_mapping_table[erecord].volumetable, f.u);
+    CHECK(so.source == NULL);
+    fixture_down(&f);
+}
+
 /* --- life cycle ----------------------------------------------------------- */
 
 TEST(Lifecycle, newAndFree)
